@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DepotError, MAX_RECEIPTS, MAX_UPLOAD_BYTES } from '../depot/receipts.js';
 import { Intake, IntakeError, MAX_OUTCOMES } from '../receiving/intake.js';
+import { SplitDomainError, SplitStoreError } from '../split/store.js';
+import { SplitBeltError } from '../split/belt.js';
 import {
   isIdentifier,
   isVersion,
@@ -14,6 +16,8 @@ const MAX_TARGET_BYTES = 512;
 const DEFAULT_PAGE = 20;
 const MAX_PAGE = 50;
 const BINARY = 'application/octet-stream';
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_VERIFY_BYTES = 256 * 1024;
 
 function integer(value: string | null, name: string, min: number, max: number): number {
   if (value === null || !/^(0|[1-9][0-9]*)$/.test(value)) {
@@ -102,6 +106,35 @@ async function readTape(request: IncomingMessage): Promise<Buffer> {
   return body.subarray(0, size);
 }
 
+async function readJson(request: IncomingMessage): Promise<unknown> {
+  const contentType = request.headers['content-type']?.trim().toLowerCase() ?? '';
+  if (!contentType.split(';')[0]!.trim().endsWith('json')) {
+    throw new IntakeError('unsupported-media-type', 415);
+  }
+  const length = request.headers['content-length'];
+  if (length !== undefined && Number(length) > MAX_JSON_BYTES) {
+    throw new IntakeError('json-budget', 413, { maximum: MAX_JSON_BYTES });
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_JSON_BYTES) {
+      throw new IntakeError('json-budget', 413, { maximum: MAX_JSON_BYTES });
+    }
+    chunks.push(chunk);
+  }
+  if (!request.complete) {
+    throw new IntakeError('incomplete-request', 400);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
+  } catch {
+    throw new IntakeError('invalid-json', 400);
+  }
+}
+
 async function route(intake: Intake, request: IncomingMessage, response: ServerResponse): Promise<void> {
   const target = request.url ?? '';
   if (!target.startsWith('/') || target.startsWith('//') || target.includes('#') ||
@@ -181,6 +214,91 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
     });
     return;
   }
+  if (resource === 'splits' && parts.length === 2 && first === 'trust') {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.split.trustInfo());
+    return;
+  }
+  if (resource === 'splits' && parts.length === 2 && first === 'verify') {
+    allowed(request, response, 'POST');
+    queries(url, []);
+    const belt = await readTape(request);
+    if (belt.length > MAX_VERIFY_BYTES) {
+      throw new IntakeError('belt-budget', 413, { maximum: MAX_VERIFY_BYTES });
+    }
+    json(response, 200, await intake.split.verifyBelt(belt));
+    return;
+  }
+  if (resource === 'splits' && parts.length === 2 && first === 'orders') {
+    if (request.method === 'GET') {
+      const query = queries(url, ['station', 'lot', 'status', 'limit']);
+      const station = query.get('station') ?? undefined;
+      const lot = query.get('lot') ?? undefined;
+      if (station !== undefined && !isIdentifier(station)) {
+        throw new IntakeError('invalid-parameter', 400, { name: 'station' });
+      }
+      if (lot !== undefined && !isIdentifier(lot)) {
+        throw new IntakeError('invalid-parameter', 400, { name: 'lot' });
+      }
+      const statusRaw = query.get('status') ?? undefined;
+      if (statusRaw !== undefined && !['pending', 'confirmed', 'rejected'].includes(statusRaw)) {
+        throw new IntakeError('invalid-parameter', 400, { name: 'status' });
+      }
+      const limit = query.has('limit') ? integer(query.get('limit'), 'limit', 1, 100) : 100;
+      json(response, 200, { items: await intake.split.listOrders({
+        station, lot,
+        status: statusRaw as 'pending' | 'confirmed' | 'rejected' | undefined,
+        limit,
+      }) });
+      return;
+    }
+    allowed(request, response, 'POST');
+    queries(url, []);
+    const body = await readJson(request);
+    const result = await intake.split.createOrder(body);
+    response.setHeader('location', `/splits/orders/${result.order.id}`);
+    json(response, result.replay ? 200 : 201, { replay: result.replay, order: result.order });
+    return;
+  }
+  if (resource === 'splits' && first === 'orders' && parts.length === 3 && second) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.split.getOrder(second));
+    return;
+  }
+  if (resource === 'splits' && first === 'orders' && parts.length === 4 && second) {
+    if (action === 'confirm') {
+      allowed(request, response, 'POST');
+      queries(url, []);
+      const result = await intake.split.confirmOrder(second);
+      json(response, 200, {
+        order: result.order,
+        beltUrl: `/splits/orders/${result.order.id}/belt`,
+        beltSha256: result.order.beltSha256,
+        beltBytes: result.order.beltBytes,
+      });
+      return;
+    }
+    if (action === 'belt') {
+      allowed(request, response, 'GET');
+      queries(url, []);
+      const result = await intake.split.getBelt(second);
+      binary(response, result.belt, {
+        etag: `"${result.order.beltSha256}"`,
+        'x-split-digest': result.order.beltSha256 ?? '',
+        'x-split-order': result.order.id,
+        'x-certificate-key-id': result.order.certificateKeyId ?? '',
+      });
+      return;
+    }
+  }
+  if (resource === 'splits' && parts.length === 4 && action === 'reconcile' && first && second) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.split.reconcile(identity(first, second)));
+    return;
+  }
   throw new IntakeError('route-not-found', 404);
 }
 
@@ -199,6 +317,18 @@ function fail(request: IncomingMessage, response: ServerResponse, error: unknown
   }
   if (error instanceof IntakeError) {
     json(response, error.status, { error: error.code, details: error.details });
+    return;
+  }
+  if (error instanceof SplitDomainError) {
+    json(response, error.status, { error: error.code, details: error.details });
+    return;
+  }
+  if (error instanceof SplitBeltError) {
+    json(response, 422, { error: error.code, position: error.position, details: error.details });
+    return;
+  }
+  if (error instanceof SplitStoreError) {
+    json(response, 503, { error: error.code });
     return;
   }
   if (error instanceof RecordError) {

@@ -11,7 +11,8 @@
     "test": "npm run build && node --test dist/tests/*.test.js",
     "start": "node dist/service/main.js",
     "station": "node dist/station/main.js",
-    "acceptance": "node dist/tests/acceptance.js"
+    "acceptance": "node dist/tests/acceptance.js",
+    "split-acceptance": "npm run build && node dist/tests/split-acceptance.js"
   },
   "devDependencies": {
     "@types/node": "22.15.3",

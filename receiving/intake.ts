@@ -11,6 +11,8 @@ import { Lots, type IntakeDecision, type LotView, type SlotView } from '../gradi
 import { TapeDecoder, type FrameOutcome, type Span } from '../wire/framing.js';
 import { assertIdentity, isDigest, lotKey, type LotIdentity, type Version } from '../wire/record.js';
 import { buildExport, type VerifiedExport } from './outbound.js';
+import { SplitManager, type SourceSnapshot } from '../split/store.js';
+import { join } from 'node:path';
 
 export const MAX_OUTCOMES = 4096;
 export const MAX_EVIDENCE_SPAN = 4096;
@@ -79,13 +81,36 @@ export class Intake {
   #ordinal = 0;
   #storedBytes = 0;
   #queue: Promise<unknown> = Promise.resolve();
+  readonly split: SplitManager;
 
-  private constructor(readonly depot: ReceiptDepot) {}
+  private constructor(readonly depot: ReceiptDepot, split: SplitManager) {
+    this.split = split;
+  }
 
   static async open(directory: string): Promise<Intake> {
-    const intake = new Intake(await ReceiptDepot.open(directory));
+    const depot = await ReceiptDepot.open(directory);
+    let intake!: Intake;
+    const split = await SplitManager.open(join(directory, 'split-state'), {
+      snapshot: (identity) => intake.snapshot(identity),
+    });
+    intake = new Intake(depot, split);
     await intake.#refresh();
     return intake;
+  }
+
+  /** 供分装子系统在同一把串行锁内读取批次复核与逐槽唯一测量。 */
+  async snapshot(identity: LotIdentity): Promise<SourceSnapshot> {
+    assertIdentity(identity);
+    return this.#withCurrent(() => {
+      const review = this.#lots.review(identity);
+      if (!review) {
+        throw new IntakeError('lot-not-found', 404);
+      }
+      return {
+        review,
+        uniqueAt: (seq: number) => this.#lots.uniqueSample(identity, seq),
+      };
+    });
   }
 
   #serial<T>(operation: () => Promise<T> | T): Promise<T> {

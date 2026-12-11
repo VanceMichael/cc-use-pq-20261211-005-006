@@ -33,7 +33,7 @@ export type LotView = LotIdentity & {
   grades: GradeCounts | null;
 };
 
-type Review = {
+export type Review = {
   view: LotView;
   verified: null | { open: OpenRecord; samples: SampleRecord[]; seal: SealRecord };
 };
@@ -157,6 +157,11 @@ class Lot {
     return { view: { ...view, status, reason }, verified: null };
   }
 
+  uniqueSample(seq: number): SampleRecord | undefined {
+    const record = uniqueRecord(this.#slots, seq);
+    return record?.kind === 'sample' ? record : undefined;
+  }
+
   slot(seq: number, offset: number, limit: number): SlotView | undefined {
     const slot = this.#slots.get(seq);
     if (!slot) {
@@ -192,6 +197,10 @@ export class Lots {
 
   review(identity: LotIdentity): Review | undefined {
     return this.#lots.get(lotKey(identity))?.review();
+  }
+
+  uniqueSample(identity: LotIdentity, seq: number): SampleRecord | undefined {
+    return this.#lots.get(lotKey(identity))?.uniqueSample(seq);
   }
 
   slot(identity: LotIdentity, seq: number, offset: number, limit: number): SlotView | undefined {

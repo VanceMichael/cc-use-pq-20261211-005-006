@@ -13,5 +13,5 @@
     "outDir": "dist",
     "types": ["node"]
   },
-  "include": ["wire", "grading", "depot", "receiving", "service", "station", "tests"]
+  "include": ["wire", "grading", "depot", "receiving", "service", "station", "split", "tests"]
 }
